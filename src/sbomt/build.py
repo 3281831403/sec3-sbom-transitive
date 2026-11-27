@@ -118,34 +118,51 @@ def parse_manifest(doc: Any) -> dict[str, Any]:
 
 
 def expand_transitive(deps: Mapping[str, list[str]], root: str) -> set[str]:
-    """Expand every dependency reachable from root, excluding root itself."""
+    """Expand every dependency reachable from root, excluding root itself.
+
+    Traversal is depth-first and keeps a visited set so diamond dependencies
+    are returned once and dependency cycles terminate instead of looping.
+    """
     found: set[str] = set()
-    stack: list[tuple[str, int]] = [(root, 0)]
+    visited: set[str] = {root}
+    stack: list[str] = [root]
     while stack:
-        node, depth = stack.pop()
+        node = stack.pop()
         for child in deps.get(node, []):
-            if depth == 0:
-                found.add(child)
-            stack.append((child, depth + 1))
+            if child in visited:
+                continue
+            visited.add(child)
+            found.add(child)
+            stack.append(child)
     return found
 
 
 def index_components(manifest: Any) -> dict[Any, dict[str, Any]]:
-    """Index components by their identity."""
+    """Index components by their ``(name, version)`` identity.
+
+    Two releases of the same package are different entries and must never
+    overwrite each other.
+    """
     indexed: dict[Any, dict[str, Any]] = {}
     for item in _component_list(manifest):
         component = _normalize_component(item)
-        indexed[component["name"]] = component
+        indexed[(component["name"], component["version"])] = component
     return indexed
 
 
 def check_coverage(manifest: Any, image: Any) -> list[dict[str, str]]:
-    """Return image components that are absent from the manifest."""
-    image_index = index_components(image)
+    """Return image components that are absent from the manifest.
+
+    The invariant is one-directional: every component actually present in
+    the image must be listed in the manifest at the same name and version.
+    Results preserve the image's component order.
+    """
+    manifest_index = index_components(manifest)
     problems: list[dict[str, str]] = []
-    for item in _component_list(manifest):
+    for item in _component_list(image):
         component = _normalize_component(item)
-        if component["name"] not in image_index:
+        identity = (component["name"], component["version"])
+        if identity not in manifest_index:
             problems.append(
                 {"name": component["name"], "version": component["version"]}
             )
@@ -157,7 +174,9 @@ def _hashes_match(expected: Any, actual: Any) -> bool:
         return True
     if not actual:
         return False
-    return str(expected)[:16] == str(actual)[:16]
+    # The entire digest has to agree; a shared prefix is not evidence of
+    # identity (the trailing bytes may still differ).
+    return str(expected) == str(actual)
 
 
 def check_hashes(manifest: Any, artifacts: Any) -> list[dict[str, Any]]:
@@ -166,9 +185,19 @@ def check_hashes(manifest: Any, artifacts: Any) -> list[dict[str, Any]]:
     problems: list[dict[str, Any]] = []
     for item in _component_list(manifest):
         component = _normalize_component(item)
+        identity = (component["name"], component["version"])
         if not component["hash"]:
+            # Every entry must record its own content hash; an unrecorded
+            # hash is a compliance failure rather than a skipped check.
+            problems.append(
+                {
+                    "name": component["name"],
+                    "version": component["version"],
+                    "reason": "missing hash",
+                }
+            )
             continue
-        artifact = artifact_index.get(component["name"])
+        artifact = artifact_index.get(identity)
         if artifact is None:
             problems.append(
                 {
@@ -192,32 +221,59 @@ def check_hashes(manifest: Any, artifacts: Any) -> list[dict[str, Any]]:
 
 
 def trace_origin(deps: Mapping[str, list[str]], component: str) -> list[str]:
-    """Return the components that introduce the target, nearest last."""
-    parents = [parent for parent, children in deps.items() if component in children]
-    return sorted(dict.fromkeys(parents))
+    """Return the components that introduce the target, nearest last.
+
+    The result is the full ancestor chain rather than just the direct
+    parent: for ``app -> lib-a -> lib-b``, tracing ``lib-b`` yields
+    ``["app", "lib-a"]``. When several dependency paths introduce the
+    component, every ancestor is included and duplicates are collapsed
+    while preserving first (root-most) order. Dependency cycles terminate.
+    """
+
+    def _walk(node: str, path_guard: set[str]) -> list[str]:
+        parents = [
+            parent for parent, children in deps.items() if node in children
+        ]
+        chain: list[str] = []
+        for parent in parents:
+            if parent in path_guard:
+                continue
+            chain.extend(_walk(parent, path_guard | {parent}))
+            chain.append(parent)
+        return chain
+
+    return list(dict.fromkeys(_walk(component, {component})))
 
 
 def validate_manifest(manifest: Any) -> list[str]:
     """Return validation issues found in the manifest."""
     issues: list[str] = []
+    seen: set[tuple[str, str]] = set()
     for item in _component_list(manifest):
         component = _normalize_component(item)
         name = component["name"]
         version = component["version"]
+        identity = (name, version)
+        if identity in seen:
+            issues.append(f"duplicate: {name}=={version}")
+        seen.add(identity)
+        if not version:
+            issues.append(f"missing version: {name}=={version}")
         if not component["hash"]:
             issues.append(f"missing hash: {name}=={version}")
     return issues
 
 
 def sbom_batch(pairs: Any) -> dict[Any, dict[str, Any]]:
-    """Compare several image manifests in one call."""
+    """Compare several image manifests in one call.
+
+    Every triple is independent: the third item is that image's own
+    component/artifact inventory and is never shared with another image.
+    """
     results: dict[Any, dict[str, Any]] = {}
-    shared_components: list[Mapping[str, Any]] | None = None
-    for image, manifest, artifacts in pairs:
-        if shared_components is None:
-            shared_components = _component_list(artifacts)
+    for image, manifest, components in pairs:
         results[image] = {
-            "uncovered": check_coverage(manifest, shared_components),
-            "hash_problems": check_hashes(manifest, shared_components),
+            "uncovered": check_coverage(manifest, components),
+            "hash_problems": check_hashes(manifest, components),
         }
     return results
